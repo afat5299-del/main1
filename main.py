@@ -280,7 +280,7 @@ def health_alias():
 @app.post("/webhook")
 def webhook():
     if WEBHOOK_SECRET:
-        supplied = request.args.get("secret", "") or request.headers.get("X-Webhook-Secret", "")
+        supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
         if not hmac.compare_digest(supplied, WEBHOOK_SECRET):
             return jsonify({"error": "unauthorized"}), 401
     update = request.get_json(silent=True) or {}
