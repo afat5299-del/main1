@@ -1,0 +1,6 @@
+.git
+__pycache__
+*.pyc
+.env
+*.sqlite3
+combined-ca-bundle.pem

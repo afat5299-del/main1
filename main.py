@@ -1,98 +1,132 @@
-import hashlib
-import hmac
-import logging
 import os
-import re
+import json
+import hmac
 import sqlite3
-import time
-from datetime import datetime, timezone
-from urllib.parse import urlparse
-
-import requests
+import logging
+from contextlib import contextmanager
+from pathlib import Path
 from flask import Flask, request, jsonify
+import requests
+import certifi
 
-API_BASE = "https://platform-api2.max.ru"
-BOT_TOKEN = os.getenv("MAX_TOKEN", "").strip()
-ADMIN_IDS = {
-    x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()
-}
-DATABASE_PATH = os.getenv("DATABASE_PATH", "users.sqlite3")
-ANKETA_URL = os.getenv("ANKETA_URL", "https://clck.ru/3Xmyex").strip()
+BASE_DIR = Path(__file__).resolve().parent
+MAX_API = "https://platform-api2.max.ru"
+MAX_TOKEN = os.getenv("MAX_TOKEN", "").strip()
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
-PORT = int(os.getenv("PORT", "8080"))
+ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+ANKETA_URL = os.getenv("ANKETA_URL", "https://clck.ru/3Xmyex").strip()
+PORT = int(os.getenv("PORT", "3000"))
+DATABASE_PATH = os.getenv("DATABASE_PATH", str(BASE_DIR / "data" / "users.sqlite3"))
+CA_BUNDLE = str(BASE_DIR / "combined-ca-bundle.pem")
+CUSTOM_CA = BASE_DIR / "mincifry_bundle.pem"
 
-logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
-log = logging.getLogger("max-bot")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("max-recruitment-bot")
 app = Flask(__name__)
 
-FIRST_MESSAGE = "Здравствуйте!\nПришлите свой номер телефона."
-SECOND_MESSAGE = (
-    "Отлично, вижу ваш отклик!\n"
-    "- Вы можете выбрать любое время для работы, так как весь процесс проходит через наше приложение.\n"
-    "- Можно использовать в качестве подработки на пару часов в день, либо работать полный день.\n"
-    "- Выплаты происходят ежедневно, оплату за каждый заказ вы также видите в приложении.\n"
-    "- Для сотрудников скидки на заказ еды, аренду самокатов и много других бонусов.\n"
-    "- Район выбираете сами, можно стартовать сразу из дома\n"
-    "- Анкета на все вакансии одна. В офисе можете озвучить предпочтение к вакансии.\n\n"
-    "Заполните анкету по ссылке ниже, а затем приходите к нам!\n"
-    "Ваша ссылка для заполнения анкеты:"
-)
+def prepare_ca_bundle():
+    """Match the working Telegram→MAX project: certifi bundle + Minцифры bundle.
+    If mincifry_bundle.pem is not present, convert available .cer files to PEM.
+    SSL verification always remains enabled.
+    """
+    parts = [Path(certifi.where()).read_bytes()]
+    if CUSTOM_CA.exists():
+        parts.append(CUSTOM_CA.read_bytes())
+    else:
+        import ssl
+        candidates = [
+            BASE_DIR / "Russian_Trusted_Root_CA.cer",
+            BASE_DIR / "Russian_Trusted_Sub_CA.cer",
+            BASE_DIR / "Russian_Trusted_Sub_CA_2024.cer",
+            BASE_DIR / "russiantrustedca.cer",
+            BASE_DIR / "2F0CB09BE3550EF17EC4F29C90ABD18BFCAAD63A.cer",
+        ]
+        for path in candidates:
+            if not path.exists():
+                continue
+            raw = path.read_bytes()
+            if b"-----BEGIN CERTIFICATE-----" in raw:
+                parts.append(raw)
+            else:
+                try:
+                    parts.append(ssl.DER_cert_to_PEM_cert(raw).encode("ascii"))
+                except Exception:
+                    log.warning("Не удалось распознать сертификат %s; пропускаем", path.name)
+    CA_BUNDLE.write_bytes(b"\n".join(parts) + b"\n")
+    log.info("CA bundle подготовлен: %s", CA_BUNDLE.name)
+    return str(CA_BUNDLE)
 
+try:
+    CA_BUNDLE = prepare_ca_bundle()
+except Exception:
+    log.exception("Не удалось подготовить CA bundle")
+    raise
+
+@contextmanager
 def db():
-    conn = sqlite3.connect(DATABASE_PATH, timeout=30)
+    Path(DATABASE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 def init_db():
-    with db() as con:
-        con.execute("""
+    with db() as conn:
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
-                chat_id TEXT,
-                first_name TEXT,
-                last_name TEXT,
+                name TEXT,
                 username TEXT,
                 phone TEXT,
-                phone_verified INTEGER NOT NULL DEFAULT 0,
-                started_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 1,
-                application_sent INTEGER NOT NULL DEFAULT 0
+                first_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+                last_seen TEXT DEFAULT CURRENT_TIMESTAMP,
+                status TEXT DEFAULT 'started'
             )
         """)
-        con.execute("CREATE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
-        con.execute("""
-            CREATE TABLE IF NOT EXISTS processed_updates (
-                update_key TEXT PRIMARY KEY,
-                processed_at TEXT NOT NULL
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT,
+                event_type TEXT,
+                payload TEXT,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
-def now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-def api_request(method, path, *, params=None, payload=None):
-    if not BOT_TOKEN:
-        raise RuntimeError("MAX_TOKEN не задан в переменных окружения")
+def api_request(method, path, *, params=None, payload=None, timeout=25):
+    if not MAX_TOKEN:
+        raise RuntimeError("Не задана переменная окружения MAX_TOKEN")
     response = requests.request(
-        method,
-        f"{API_BASE}{path}",
-        headers={"Authorization": BOT_TOKEN, "Content-Type": "application/json"},
-        params=params,
-        json=payload,
-        timeout=25,
+        method, f"{MAX_API}{path}", params=params,
+        headers={"Authorization": MAX_TOKEN, "Content-Type": "application/json"},
+        json=payload, timeout=timeout, verify=CA_BUNDLE
     )
+    try:
+        data = response.json()
+    except ValueError:
+        data = {"response": response.text[:1000]}
     if not response.ok:
-        # Не логируем заголовки и токен.
-        log.error("MAX API error %s %s: HTTP %s, body=%s",
-                  method, path, response.status_code, response.text[:500])
-        response.raise_for_status()
-    if response.text:
-        try:
-            return response.json()
-        except ValueError:
-            return {"raw": response.text}
-    return {}
+        raise RuntimeError(f"MAX API {path}: HTTP {response.status_code}: {data}")
+    return data
+
+def save_user(user_id, name="", username="", phone=None, status="started"):
+    with db() as conn:
+        conn.execute("""
+            INSERT INTO users(user_id, name, username, phone, status)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+              name=CASE WHEN excluded.name!='' THEN excluded.name ELSE users.name END,
+              username=CASE WHEN excluded.username!='' THEN excluded.username ELSE users.username END,
+              phone=COALESCE(excluded.phone, users.phone),
+              last_seen=CURRENT_TIMESTAMP,
+              status=CASE WHEN excluded.status!='started' THEN excluded.status ELSE users.status END
+        """, (str(user_id), name or "", username or "", phone, status))
 
 def send_message(user_id, text, attachments=None):
     body = {"text": text}
@@ -104,350 +138,162 @@ def contact_keyboard():
     return [{
         "type": "inline_keyboard",
         "payload": {
-            "buttons": [[
-                {"type": "request_contact", "text": "Поделиться номером телефона"}
-            ]]
+            "buttons": [[{"type": "request_contact", "text": "Поделиться номером телефона"}]]
         }
     }]
 
-def application_keyboard():
-    return [{
-        "type": "inline_keyboard",
-        "payload": {
-            "buttons": [[
-                {"type": "link", "text": "Заполнить анкету", "url": ANKETA_URL}
-            ]]
-        }
-    }]
+def send_welcome(user_id):
+    return send_message(
+        user_id,
+        "Здравствуйте! 👋\n\nЧтобы продолжить оформление заявки на работу, нажмите кнопку ниже и поделитесь номером телефона. После этого отправлю ссылку на анкету.",
+        contact_keyboard()
+    )
 
-def upsert_user(user_id, chat_id=None, user=None, active=1):
-    user = user or {}
-    stamp = now_iso()
-    with db() as con:
-        con.execute("""
-            INSERT INTO users
-                (user_id, chat_id, first_name, last_name, username, started_at, updated_at, active)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                chat_id=COALESCE(excluded.chat_id, users.chat_id),
-                first_name=COALESCE(excluded.first_name, users.first_name),
-                last_name=COALESCE(excluded.last_name, users.last_name),
-                username=COALESCE(excluded.username, users.username),
-                updated_at=excluded.updated_at,
-                active=excluded.active
-        """, (
-            str(user_id), str(chat_id) if chat_id is not None else None,
-            user.get("first_name"), user.get("last_name"), user.get("username"),
-            stamp, stamp, active
-        ))
-
-def save_phone(user_id, phone, verified):
-    normalized = normalize_phone(phone)
-    if not normalized:
-        return False
-    with db() as con:
-        con.execute("""
-            UPDATE users SET phone=?, phone_verified=?, updated_at=?
-            WHERE user_id=?
-        """, (normalized, int(bool(verified)), now_iso(), str(user_id)))
-    return True
-
-def normalize_phone(value):
-    if not value:
-        return None
-    digits = re.sub(r"\D", "", str(value))
-    if len(digits) < 10 or len(digits) > 15:
-        return None
-    return "+" + digits
-
-def contact_phone(payload):
-    """Extract phone and the contact fields from the MAX contact attachment."""
-    payload = payload or {}
-    vcf = (payload.get("vcf_info") or "").replace("\\r\\n", "\r\n")
-    phone = None
-    # Prefer TEL in vCard; fallback to common max_info structures.
-    match = re.search(r"(?im)^TEL[^:]*:([^\r\n]+)", vcf)
-    if match:
-        phone = match.group(1).strip()
-    if not phone:
-        info = payload.get("max_info") or {}
-        for key in ("phone", "phone_number", "tel"):
-            if info.get(key):
-                phone = info[key]
-                break
-    return phone, vcf, payload.get("hash")
-
-def verify_contact_hash(vcf_info, supplied_hash):
-    if not BOT_TOKEN or not vcf_info or not supplied_hash:
-        return False
-    # MAX documentation: HMAC-SHA256(access_token, vcf_info).
-    expected = hmac.new(
-        BOT_TOKEN.encode("utf-8"),
-        vcf_info.encode("utf-8"),
-        hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(expected, str(supplied_hash))
-
-def get_message(update):
-    return update.get("message") or update.get("body") or {}
-
-def get_sender(message, update):
+def get_user_from_update(update):
+    user = update.get("user") or {}
+    message = update.get("message") or {}
     sender = message.get("sender") or update.get("user") or {}
-    return sender
+    user_id = sender.get("user_id") or update.get("user_id") or update.get("chat_id")
+    name = sender.get("name") or ""
+    username = sender.get("username") or ""
+    return str(user_id) if user_id is not None else "", name, username, message
 
-def update_key(update):
-    # MAX updates may not expose a universal event ID in all payload variants.
-    # A stable digest prevents accidental duplicate handling where payload repeats.
-    raw = json_dumps(update)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-def json_dumps(value):
-    import json
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-def already_processed(key):
-    with db() as con:
-        return con.execute("SELECT 1 FROM processed_updates WHERE update_key=?", (key,)).fetchone() is not None
-
-def mark_processed(key):
-    with db() as con:
-        con.execute("INSERT OR IGNORE INTO processed_updates(update_key, processed_at) VALUES (?, ?)",
-                    (key, now_iso()))
+def extract_phone(message):
+    for attachment in message.get("attachments") or []:
+        if attachment.get("type") == "contact":
+            payload = attachment.get("payload") or {}
+            contact = payload.get("contact") or payload
+            phone = contact.get("phone_number") or contact.get("phone") or payload.get("phone_number")
+            if phone:
+                return str(phone)
+    return None
 
 def is_admin(user_id):
     return str(user_id) in ADMIN_IDS
 
-def send_admin_help(user_id):
-    text = (
-        "Команды администратора:\n"
-        "/find +79990000000 — найти пользователя по номеру\n"
-        "/users — количество пользователей\n"
-        "/send +79990000000 Текст сообщения — написать одному\n"
-        "/send_selected +79990000000,+79991112233 Текст — написать выбранным\n"
-        "/broadcast Текст сообщения — отправить активной базе\n"
-        "/export — получить список пользователей в текстовом виде\n\n"
-        "В рассылку входят пользователи, которые запускали бота и не остановили его."
-    )
-    send_message(user_id, text)
-
-def admin_command(user_id, text):
-    if not is_admin(user_id):
-        return False
-    text = text.strip()
-    if text in ("/admin", "/help"):
-        send_admin_help(user_id)
-        return True
-    if text == "/users":
-        with db() as con:
-            total = con.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            active = con.execute("SELECT COUNT(*) FROM users WHERE active=1").fetchone()[0]
-            phones = con.execute("SELECT COUNT(*) FROM users WHERE phone IS NOT NULL").fetchone()[0]
-        send_message(user_id, f"Всего: {total}\nАктивных: {active}\nС номером: {phones}")
-        return True
-    if text.startswith("/find "):
-        phone = normalize_phone(text.split(maxsplit=1)[1])
-        if not phone:
-            send_message(user_id, "Не распознал номер. Пример: /find +79990000000")
-            return True
-        with db() as con:
-            rows = con.execute("SELECT * FROM users WHERE phone=? ORDER BY updated_at DESC", (phone,)).fetchall()
+def handle_admin_command(user_id, text):
+    command, _, rest = text.partition(" ")
+    rest = rest.strip()
+    if command == "/stats":
+        with db() as conn:
+            total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            phones = conn.execute("SELECT COUNT(*) FROM users WHERE phone IS NOT NULL AND phone!=''").fetchone()[0]
+        send_message(user_id, f"Пользователей: {total}\nС телефонами: {phones}")
+    elif command == "/find":
+        if not rest:
+            send_message(user_id, "Формат: /find телефон_или_имя")
+            return
+        pattern = f"%{rest}%"
+        with db() as conn:
+            rows = conn.execute("SELECT user_id,name,username,phone,first_seen FROM users WHERE name LIKE ? OR username LIKE ? OR phone LIKE ? OR user_id LIKE ? ORDER BY first_seen DESC LIMIT 20",
+                                (pattern, pattern, pattern, pattern)).fetchall()
         if not rows:
-            send_message(user_id, "Пользователь с таким номером не найден.")
+            send_message(user_id, "Ничего не найдено.")
         else:
-            lines = []
-            for r in rows[:20]:
-                lines.append(
-                    f"Имя: {r['first_name'] or ''} {r['last_name'] or ''}\n"
-                    f"Телефон: {r['phone']}\nMAX user_id: {r['user_id']}\n"
-                    f"Активен: {'да' if r['active'] else 'нет'}\n"
-                    f"Проверен MAX: {'да' if r['phone_verified'] else 'нет'}"
-                )
-            send_message(user_id, "\n\n".join(lines))
-        return True
-    if text.startswith("/send_selected "):
-        rest = text[len("/send_selected "):]
-        split = rest.split(maxsplit=1)
-        if len(split) != 2:
-            send_message(user_id, "Формат: /send_selected +79990000000,+79991112233 Текст")
-            return True
-        phone_list, message = split[0], split[1]
-        phones = [normalize_phone(p) for p in phone_list.split(",")]
-        phones = list(dict.fromkeys(p for p in phones if p))
-        if not phones:
-            send_message(user_id, "Не распознал номера.")
-            return True
-        with db() as con:
-            placeholders = ",".join("?" for _ in phones)
-            rows = con.execute(
-                f"SELECT user_id, phone FROM users WHERE active=1 AND phone IN ({placeholders})",
-                phones
-            ).fetchall()
+            send_message(user_id, "\n".join(
+                f"ID: {r['user_id']} | {r['name'] or '-'} | @{r['username'] or '-'} | {r['phone'] or '-'}"
+                for r in rows
+            ))
+    elif command == "/send":
+        target, sep, body = rest.partition(" ")
+        if not sep or not target or not body:
+            send_message(user_id, "Формат: /send ID_пользователя текст сообщения")
+            return
+        send_message(target, body)
+        send_message(user_id, "Сообщение отправлено.")
+    elif command == "/broadcast":
+        if not rest:
+            send_message(user_id, "Формат: /broadcast текст сообщения")
+            return
+        with db() as conn:
+            ids = [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
         sent, failed = 0, 0
-        for row in rows:
+        for target in ids:
             try:
-                send_message(row["user_id"], message)
+                send_message(target, rest)
                 sent += 1
-                time.sleep(0.55)
             except Exception:
                 failed += 1
-        send_message(user_id, f"Выбрано номеров: {len(phones)}\nНайдено активных: {len(rows)}\nОтправлено: {sent}\nОшибок: {failed}")
-        return True
-    if text.startswith("/send "):
-        rest = text[len("/send "):]
-        split = rest.split(maxsplit=1)
-        if len(split) != 2:
-            send_message(user_id, "Формат: /send +79990000000 Текст сообщения")
-            return True
-        phone = normalize_phone(split[0])
-        message = split[1]
-        if not phone:
-            send_message(user_id, "Не распознал номер.")
-            return True
-        with db() as con:
-            row = con.execute("SELECT user_id, active FROM users WHERE phone=? ORDER BY updated_at DESC LIMIT 1", (phone,)).fetchone()
-        if not row:
-            send_message(user_id, "Пользователь не найден.")
-        elif not row["active"]:
-            send_message(user_id, "Пользователь остановил бота; сообщение не отправлено.")
-        else:
-            try:
-                send_message(row["user_id"], message)
-                send_message(user_id, "Сообщение отправлено.")
-            except Exception as exc:
-                log.warning("Admin direct send failed: %s", exc)
-                send_message(user_id, "Не удалось отправить. Проверьте логи Bothost.")
-        return True
-    if text.startswith("/broadcast "):
-        message = text[len("/broadcast "):].strip()
-        if not message:
-            send_message(user_id, "После команды укажите текст.")
-            return True
-        with db() as con:
-            rows = con.execute("SELECT user_id FROM users WHERE active=1").fetchall()
-        sent, failed = 0, 0
-        for row in rows:
-            try:
-                send_message(row["user_id"], message)
-                sent += 1
-            except Exception as exc:
-                failed += 1
-                log.warning("Broadcast failed for user_id=%s: %s", row["user_id"], exc)
-            time.sleep(0.55)  # API rate limit: max 2 messages/sec per dialog.
-        send_message(user_id, f"Рассылка завершена.\nВсего активных: {len(rows)}\nОтправлено: {sent}\nОшибок: {failed}")
-        return True
-    if text == "/export":
-        with db() as con:
-            rows = con.execute(
-                "SELECT phone, first_name, last_name, user_id, active, phone_verified FROM users ORDER BY started_at DESC LIMIT 100"
-            ).fetchall()
-        if not rows:
-            send_message(user_id, "База пока пустая.")
-        else:
-            lines = ["Телефон | Имя | MAX ID | Активен | Номер подтверждён"]
-            for r in rows:
-                lines.append(
-                    f"{r['phone'] or '—'} | {(r['first_name'] or '')} {(r['last_name'] or '')} | "
-                    f"{r['user_id']} | {r['active']} | {r['phone_verified']}"
-                )
-            # Keep within MAX message length.
-            for i in range(0, len(lines), 25):
-                send_message(user_id, "\n".join(lines[i:i+25])[:3900])
-        return True
-    return False
+                log.exception("Ошибка рассылки пользователю %s", target)
+        send_message(user_id, f"Рассылка завершена. Отправлено: {sent}; ошибок: {failed}.")
+    else:
+        send_message(user_id, "Команды администратора:\n/stats — статистика\n/find запрос — поиск\n/send ID текст — написать пользователю\n/broadcast текст — рассылка")
 
 def process_update(update):
-    utype = update.get("update_type", "")
-    message = get_message(update)
-    sender = get_sender(message, update)
-    user_id = sender.get("user_id") or update.get("user_id")
-    chat_id = message.get("recipient", {}).get("chat_id") or message.get("chat_id") or update.get("chat_id")
-
-    if utype == "bot_stopped":
-        stopped_user = update.get("user") or sender
-        stopped_id = stopped_user.get("user_id")
-        if stopped_id is not None:
-            upsert_user(stopped_id, update.get("chat_id"), stopped_user, active=0)
+    update_type = update.get("update_type", "")
+    if update_type in ("bot_started", "message_chat_created"):
+        user = update.get("user") or {}
+        user_id = user.get("user_id") or update.get("chat_id")
+        if user_id is None:
+            return
+        save_user(user_id, user.get("name", ""), user.get("username", ""))
+        send_welcome(user_id)
         return
-
-    if utype == "bot_started":
-        started_user = update.get("user") or sender
-        started_id = started_user.get("user_id")
-        if started_id is not None:
-            upsert_user(started_id, update.get("chat_id"), started_user, active=1)
-            send_message(started_id, FIRST_MESSAGE, contact_keyboard())
+    if update_type != "message_created":
+        log.info("Пропускаем update_type=%s", update_type)
         return
-
-    if utype != "message_created" or user_id is None:
+    user_id, name, username, message = get_user_from_update(update)
+    if not user_id:
+        log.warning("В update нет user_id: %s", json.dumps(update, ensure_ascii=False)[:1000])
         return
-
-    upsert_user(user_id, chat_id, sender, active=1)
-    body = message.get("body") or {}
-    if isinstance(body, dict):
-        text = (body.get("text") or message.get("text") or "").strip()
-        attachments = body.get("attachments") or message.get("attachments") or []
-    else:
-        text = (str(body) or message.get("text") or "").strip()
-        attachments = message.get("attachments") or []
-
-    if text.lower() == "/myid":
-        send_message(user_id, f"Ваш MAX user_id: {user_id}")
-        return
-
+    text = (message.get("body") or {}).get("text") or message.get("text") or ""
+    phone = extract_phone(message)
+    save_user(user_id, name, username, phone, "contact_received" if phone else "message")
     if is_admin(user_id) and text.startswith("/"):
-        if admin_command(user_id, text):
-            return
-
-    if text.lower() in ("/start", "старт", "начать"):
-        send_message(user_id, FIRST_MESSAGE, contact_keyboard())
-        return
-
-    contact = next((a for a in attachments if a.get("type") == "contact"), None)
-    if contact:
-        payload = contact.get("payload") or {}
-        phone, vcf_info, supplied_hash = contact_phone(payload)
-        verified = verify_contact_hash(vcf_info, supplied_hash)
-        if not phone:
-            send_message(user_id, "Не удалось прочитать номер из контакта. Нажмите кнопку ниже и отправьте контакт ещё раз.", contact_keyboard())
-            return
-        if not save_phone(user_id, phone, verified):
-            send_message(user_id, "Не удалось распознать номер телефона. Попробуйте отправить контакт ещё раз.", contact_keyboard())
-            return
-        # The number is saved and associated with MAX user_id; send the application link.
-        send_message(user_id, SECOND_MESSAGE, application_keyboard())
-        with db() as con:
-            con.execute("UPDATE users SET application_sent=1, updated_at=? WHERE user_id=?", (now_iso(), str(user_id)))
-        return
-
-    # A manual phone number is deliberately not treated as verified registration.
-    if text and re.search(r"\+?\d[\d\s()\-]{8,}", text):
-        send_message(user_id, "Чтобы подтвердить номер, нажмите кнопку «Поделиться номером телефона» ниже.", contact_keyboard())
-        return
+        handle_admin_command(user_id, text)
+    elif phone:
+        send_message(user_id, f"Спасибо! Номер получен. Теперь заполните анкету:\n{ANKETA_URL}")
+        with db() as conn:
+            conn.execute("UPDATE users SET status='form_sent', last_seen=CURRENT_TIMESTAMP WHERE user_id=?", (str(user_id),))
+    elif text.strip().lower() in ("/start", "start", "начать"):
+        send_welcome(user_id)
+    elif text.strip():
+        send_message(user_id, f"Чтобы продолжить, нажмите кнопку и поделитесь номером телефона.\n\nСсылка на анкету: {ANKETA_URL}", contact_keyboard())
+    else:
+        send_welcome(user_id)
 
 @app.get("/")
 def health():
-    return jsonify({"status": "ok", "service": "MAX recruitment bot"})
+    return jsonify({"service": "MAX recruitment bot", "status": "ok"})
+
+@app.get("/health")
+def health_alias():
+    return jsonify({"status": "ok"})
 
 @app.post("/webhook")
 def webhook():
     if WEBHOOK_SECRET:
-        supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
+        supplied = request.args.get("secret", "") or request.headers.get("X-Webhook-Secret", "")
         if not hmac.compare_digest(supplied, WEBHOOK_SECRET):
             return jsonify({"error": "unauthorized"}), 401
     update = request.get_json(silent=True) or {}
     try:
-        key = update_key(update)
-        if already_processed(key):
-            return jsonify({"ok": True, "duplicate": True})
         process_update(update)
-        mark_processed(key)
-        return jsonify({"ok": True})
+    except Exception:
+        log.exception("Ошибка обработки Webhook")
+        # Return 200 so MAX doesn't hammer the same malformed update indefinitely;
+        # error is retained in service logs.
+    return jsonify({"ok": True}), 200
+
+def register_webhook():
+    if not MAX_TOKEN:
+        log.warning("MAX_TOKEN не задан; регистрация Webhook пропущена.")
+        return
+    url = os.getenv("WEBHOOK_URL", "").strip()
+    if not url:
+        log.warning("WEBHOOK_URL не задан. После запуска добавьте публичный адрес Bothost + /webhook в WEBHOOK_URL.")
+        return
+    payload = {"url": url, "update_types": ["message_created", "bot_started", "message_chat_created"]}
+    if WEBHOOK_SECRET:
+        payload["secret"] = WEBHOOK_SECRET
+    try:
+        result = api_request("POST", "/subscriptions", payload=payload)
+        log.info("Webhook зарегистрирован: %s", result)
     except Exception as exc:
-        log.exception("Failed to process webhook update")
-        # Return 500 so MAX can retry if supported by its delivery mechanism.
-        return jsonify({"error": "processing_failed"}), 500
+        log.error("Не удалось зарегистрировать Webhook: %s", exc)
 
 if __name__ == "__main__":
     init_db()
-    if not BOT_TOKEN:
-        log.warning("MAX_TOKEN is not set. Add it in Bothost environment variables.")
+    register_webhook()
+    log.info("Запускаем MAX recruitment bot на порту %s", PORT)
     app.run(host="0.0.0.0", port=PORT)

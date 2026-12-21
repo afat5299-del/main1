@@ -1,0 +1,3 @@
+For exact reuse of the working Telegram→MAX SSL setup, upload mincifry_bundle.pem from:
+https://github.com/afat5299-del/max-relay/blob/main/mincifry_bundle.pem
+to this folder in Bothost. Do not rename the file. The app can also use available .cer files.
