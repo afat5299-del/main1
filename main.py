@@ -184,7 +184,9 @@ def extract_phone(message):
     return None
 
 def is_admin(user_id):
-    return str(user_id) in ADMIN_IDS
+    result = str(user_id).strip() == "164402757"
+    log.info("Проверка администратора: user_id=%s, is_admin=%s", user_id, result)
+    return result
 
 def handle_admin_command(user_id, text):
     command, _, rest = text.partition(" ")
