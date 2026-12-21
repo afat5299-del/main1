@@ -17,7 +17,7 @@ ADMIN_IDS = {x.strip() for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip
 ANKETA_URL = os.getenv("ANKETA_URL", "https://clck.ru/3Xmyex").strip()
 PORT = int(os.getenv("PORT", "3000"))
 DATABASE_PATH = os.getenv("DATABASE_PATH", str(BASE_DIR / "data" / "users.sqlite3"))
-CA_BUNDLE = str(BASE_DIR / "combined-ca-bundle.pem")
+CA_BUNDLE = BASE_DIR / "combined-ca-bundle.pem"
 CUSTOM_CA = BASE_DIR / "mincifry_bundle.pem"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -263,7 +263,7 @@ def health_alias():
 @app.post("/webhook")
 def webhook():
     if WEBHOOK_SECRET:
-        supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
+        supplied = request.args.get("secret", "") or request.headers.get("X-Webhook-Secret", "")
         if not hmac.compare_digest(supplied, WEBHOOK_SECRET):
             return jsonify({"error": "unauthorized"}), 401
     update = request.get_json(silent=True) or {}
