@@ -3,6 +3,7 @@ import json
 import hmac
 import sqlite3
 import logging
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from flask import Flask, request, jsonify
@@ -159,13 +160,27 @@ def get_user_from_update(update):
     return str(user_id) if user_id is not None else "", name, username, message
 
 def extract_phone(message):
-    for attachment in message.get("attachments") or []:
-        if attachment.get("type") == "contact":
-            payload = attachment.get("payload") or {}
-            contact = payload.get("contact") or payload
-            phone = contact.get("phone_number") or contact.get("phone") or payload.get("phone_number")
-            if phone:
-                return str(phone)
+    """Extract a shared phone from MAX's message body attachments.
+
+    MAX places attachments under message.body.attachments and commonly returns
+    a contact payload with vcf_info rather than a phone_number field.
+    """
+    body = message.get("body") or {}
+    attachments = body.get("attachments") or message.get("attachments") or []
+    for attachment in attachments:
+        if attachment.get("type") != "contact":
+            continue
+        payload = attachment.get("payload") or {}
+        contact = payload.get("contact") or payload
+        phone = (contact.get("phone_number") or contact.get("phone") or
+                 payload.get("phone_number") or payload.get("phone"))
+        if phone:
+            return str(phone).strip()
+        vcf_info = payload.get("vcf_info") or contact.get("vcf_info") or ""
+        # VCF phone entries look like TEL;TYPE=cell:+79991234567
+        match = re.search(r"(?im)^TEL[^:]*:([^\r\n]+)", vcf_info)
+        if match:
+            return match.group(1).strip()
     return None
 
 def is_admin(user_id):
@@ -238,6 +253,8 @@ def process_update(update):
         return
     text = (message.get("body") or {}).get("text") or message.get("text") or ""
     phone = extract_phone(message)
+    if phone:
+        log.info("Контакт получен от user_id=%s", user_id)
     save_user(user_id, name, username, phone, "contact_received" if phone else "message")
     if is_admin(user_id) and text.startswith("/"):
         handle_admin_command(user_id, text)
@@ -263,7 +280,7 @@ def health_alias():
 @app.post("/webhook")
 def webhook():
     if WEBHOOK_SECRET:
-        supplied = request.headers.get("X-Max-Bot-Api-Secret", "")
+        supplied = request.args.get("secret", "") or request.headers.get("X-Webhook-Secret", "")
         if not hmac.compare_digest(supplied, WEBHOOK_SECRET):
             return jsonify({"error": "unauthorized"}), 401
     update = request.get_json(silent=True) or {}
